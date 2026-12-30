@@ -28,33 +28,57 @@ function contents() {
   }
   return c;
 }
-// a busy Google is asked again: all models, then a pause, up to three rounds and about a minute
+// One model hangs or is busy: the next one is asked too, the first good answer wins. All failed: a pause and again, up to three rounds and about a minute.
+let good = null, tries = [];                                            // the model that answered last, and what Google said (shown in the settings)
+const tell = (t) => { const w = $('.wait'); if (w) w.textContent = t; };
 async function ask() {
-  let r; const end = Date.now() + 60000;
+  const end = Date.now() + 60000, full = new Set(); let r; tries = [];
   for (const pause of [0, 1500, 4000]) {
-    if (pause) { const w = $('.wait'); if (w) w.textContent = 'Google занят, пробую ещё раз'; await new Promise((ok) => setTimeout(ok, pause + Math.random() * 500)); }
-    r = await round(end); if (!r.again || Date.now() > end) break;
+    if (pause) { tell('Google занят, пробую ещё раз'); await new Promise((ok) => setTimeout(ok, pause + Math.random() * 500)); }
+    const list = MODELS.filter((m) => !full.has(m[0])); if (good && Date.now() - good.t < 6e5) list.sort((x, y) => (y[0] === good.name) - (x[0] === good.name));
+    if (!list.length) break;
+    r = await race(list, full, end); if (!r.again || Date.now() > end) break;
   }
   return r;
 }
-async function round(end) {
-  let why = 'Нет связи. Проверь интернет.', again = false;
-  for (const [name, level] of MODELS) {
-    if (Date.now() > end) break;
-    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 25000);
-    try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${name}:generateContent`, { method: 'POST', signal: stop.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': get('key') }, body: JSON.stringify({ systemInstruction: { parts: [{ text: G(new Date().toLocaleString('ru', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })) }] }, contents: contents(), generationConfig: { maxOutputTokens: 2000, thinkingConfig: { thinkingLevel: level } } }) });
-      const j = await r.json().catch(() => ({}));
-      if (r.ok) { const x = (j.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim(); if (x) return { x }; return { why: 'Google не дал ему ответить на это. Скажи другими словами.' }; }
-      const g = j.error?.message || '';
-      if (/api.?key|credential|unauthenti/i.test(g) || r.status === 401) return { why: 'Google не принял ключ. Скопируй его ещё раз целиком и вставь в настройках.' };
-      if (/location|region|country/i.test(g)) return { why: 'Google не даёт этот сервис в твоей стране.' };
-      if (r.status >= 500) again = true;
-      why = r.status === 429 ? 'Бесплатный лимит на сейчас кончился. Попробуй позже.' : r.status >= 500 ? `Google сейчас перегружен (${r.status}). Текст не пропал, нажми «Отправить» через пару минут.` : 'Google отвечает: ' + (g.slice(0, 160) || r.status);
-      if (r.status !== 429 && r.status !== 404 && r.status < 500) break;
-    } catch (e) { if (e.name === 'AbortError') { why = 'Слишком долго нет ответа. Попробуй ещё раз.'; continue; } why = 'Нет связи. Проверь интернет.'; again = false; break; } finally { clearTimeout(timer); }
-  }
-  return { why, again };
+function race(list, full, end) {
+  return new Promise((done) => {
+    const stop = new AbortController(); let i = 0, live = 0, over = false, timer, bad = null;
+    const finish = (r) => { over = true; clearTimeout(timer); stop.abort(); done(r); };
+    const next = () => {
+      clearTimeout(timer); if (over) return;
+      if (i >= list.length || Date.now() > end) { if (!live) finish(bad); return; }
+      const m = list[i++]; live++; if (live > 1) tell('Google тормозит, спрашиваю ещё одну модель');
+      one(m, stop.signal).then((r) => {
+        live--; if (over) return;
+        if (r.x) good = { name: m[0], t: Date.now() };
+        if (r.x || r.stop) return finish(r);
+        if (r.full) full.add(m[0]); if (!bad || r.again) bad = r; next();
+      });
+      timer = setTimeout(next, 4000);
+    };
+    next();
+  });
+}
+async function one([name, level], signal) {
+  const own = new AbortController(), t0 = Date.now(), quit = () => own.abort(), timer = setTimeout(quit, 25000); signal.addEventListener('abort', quit);
+  const mark = (w) => tries.push(name.replace('gemini-', '') + ': ' + w + ', ' + ((Date.now() - t0) / 1000).toFixed(1) + ' с');
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${name}:generateContent`, { method: 'POST', signal: own.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': get('key') }, body: JSON.stringify({ systemInstruction: { parts: [{ text: G(new Date().toLocaleString('ru', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })) }] }, contents: contents(), generationConfig: { maxOutputTokens: 2000, thinkingConfig: { thinkingLevel: level } } }) });
+    const j = await r.json(), g = j.error?.message || '';
+    if (r.ok) { const x = (j.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim(); mark(x ? 'ответил' : 'пусто'); return x ? { x } : { stop: 1, why: 'Google не дал ему ответить на это. Скажи другими словами.' }; }
+    mark(r.status);
+    if (/api.?key|credential|unauthenti/i.test(g) || r.status === 401) return { stop: 1, why: 'Google не принял ключ. Скопируй его ещё раз целиком и вставь в настройках.' };
+    if (/location|region|country/i.test(g)) return { stop: 1, why: 'Google не даёт этот сервис в твоей стране.' };
+    if (r.status === 429) return { full: 1, why: 'Бесплатный лимит на сейчас кончился. Попробуй позже.' };
+    if (r.status >= 500) return { again: 1, why: `Google сейчас перегружен (${r.status}). Текст не пропал, нажми «Отправить» через пару минут.` };
+    return { full: 1, why: 'Google отвечает: ' + (g.slice(0, 160) || r.status) };
+  } catch (e) {
+    if (signal.aborted) return {};
+    if (e.name === 'AbortError') { mark('молчит'); return { why: 'Слишком долго нет ответа. Попробуй ещё раз.' }; }
+    if (e instanceof SyntaxError) { mark('обрыв'); return { again: 1, why: 'Google ответил с ошибкой. Попробуй ещё раз.' }; }
+    mark('нет связи'); return { stop: 1, why: 'Нет связи. Проверь интернет.' };
+  } finally { clearTimeout(timer); signal.removeEventListener('abort', quit); }
 }
 const size = () => { text.style.height = ''; text.style.height = Math.min(text.scrollHeight, 150) + 'px'; put('draft', text.value); };
 async function send() {
@@ -74,7 +98,7 @@ const A = {
   start(b) { text.value = START[b.textContent]; size(); text.focus(); text.setSelectionRange(text.value.length, text.value.length); },
   copy(b) { const t = b.previousElementSibling.textContent; if (window.Phone) Phone.copy(t); else navigator.clipboard?.writeText(t); toast('Скопировано'); },
   close: () => sheet.close(),
-  menu: () => open(`<h2>Настройки</h2><p>Он помнит последние ${SEND} сообщений. Вся переписка лежит только на этом телефоне, а при ответе уходит в Google.</p>${newApp() ? `<button class="go" data-a="getapp">Скачать версию ${esc(newApp())}</button>` : ''}<button class="go" data-a="key">${get('key') ? 'Сменить ключ' : 'Вставить ключ'}</button><button class="bad" data-a="wipe">Стереть переписку</button><button data-a="close">Закрыть</button>${window.Phone?.version ? `<p class="ver">Версия ${esc(Phone.version())}. Обновляется сам.</p>` : ''}`),
+  menu: () => open(`<h2>Настройки</h2><p>Он помнит последние ${SEND} сообщений. Вся переписка лежит только на этом телефоне, а при ответе уходит в Google.</p>${newApp() ? `<button class="go" data-a="getapp">Скачать версию ${esc(newApp())}</button>` : ''}<button class="go" data-a="key">${get('key') ? 'Сменить ключ' : 'Вставить ключ'}</button><button class="bad" data-a="wipe">Стереть переписку</button><button data-a="close">Закрыть</button>${window.Phone?.version ? `<p class="ver">Версия ${esc(Phone.version())}. Обновляется сам.</p>` : ''}${tries.length ? `<p class="ver">Последний ответ Google:<br>${tries.slice(-8).map(esc).join('<br>')}</p>` : ''}`),
   getapp() { Phone.getApp(); sheet.close(); },
   key: () => open(`<h2>Нужен ключ Google</h2><p>Он бесплатный, вставить надо один раз. Подойдёт и тот, что уже стоит в Prokachka.</p><ol><li>Нажми «Получить ключ» и войди в Google.</li><li>Нажми Create API key и скопируй ключ.</li><li>Вернись сюда и вставь.</li></ol><label for="k">Ключ</label><input id="k" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><p style="margin-top:12px">Google даёт ключ с 18 лет. На бесплатном тарифе переписку могут читать люди в Google, поэтому пиши без имён, паролей и интимного.</p><button class="go" data-a="savekey">Сохранить ключ</button><button data-a="getkey">Получить ключ</button>${get('key') ? '<button class="bad" data-a="dropkey">Удалить ключ</button>' : ''}<button data-a="close">Закрыть</button>`),
   getkey() { if (window.Phone) Phone.openKey(); else window.open('https://aistudio.google.com/apikey'); },
