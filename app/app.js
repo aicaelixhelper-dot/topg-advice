@@ -1,0 +1,93 @@
+// The chat. His brain is Google Gemini on the owner's own free key. The key and the talk stay in this app's storage.
+const $ = (q) => document.querySelector(q), esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const MODELS = [['gemini-3.8-flash', 'LOW'], ['gemini-3.6-flash', 'LOW'], ['gemini-3.5-flash-lite', 'MINIMAL'], ['gemini-3.1-flash-lite', 'MINIMAL']], KEEP = 400, SEND = 80;
+const START = { 'Она не отвечает': 'Она не отвечает мне. ', 'Мы поссорились': 'Мы поссорились. ', 'Я ревную': 'Я ревную. ', 'Что ей написать?': 'Помоги написать ей. Ситуация такая: ', 'Как поставить границу?': 'Хочу поставить границу. Мне не нравится, что ' };
+const get = (k) => { try { return localStorage.getItem(k) || ''; } catch { return ''; } }, put = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
+let M = [], busy = false, turn = 0; try { M = JSON.parse(get('talk') || '[]'); } catch {}
+const save = () => put('talk', JSON.stringify(M = M.slice(-KEEP))), date = (t) => new Date(t).toLocaleDateString('ru', { day: 'numeric', month: 'long' });
+let hush; const toast = (t) => { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(hush); hush = setTimeout(() => e.classList.remove('on'), 2200); };
+const sheet = $('#sheet'), text = $('#text'), open = (h) => { sheet.innerHTML = h; if (!sheet.open) sheet.showModal(); };
+
+// "> words" is a message for her: it gets its own block and a copy button
+function his(x) {
+  const out = []; for (const l of x.split('\n')) { const s = l.match(/^\s*>\s*(.+)/); if (s) out.push({ s: s[1] }); else if (out.length && out.at(-1).t != null) out.at(-1).t += '\n' + l; else out.push({ t: l }); }
+  return out.map((o) => (o.s ? `<div class="send"><p>${esc(o.s)}</p><button data-a="copy">Скопировать</button></div>` : o.t.trim() ? `<div class="m him">${esc(o.t.trim())}</div>` : '')).join('');
+}
+function draw() {
+  const e = $('#log'); document.body.classList.toggle('new', !M.length);
+  if (!M.length) { e.innerHTML = `<div class="hi"><img src="g.webp" alt="Top G в тёмных очках"><div><h2>Рассказывай. Разберём.</h2><ul>${Object.keys(START).map((k) => `<li><button data-a="start">${k}</button></li>`).join('')}</ul></div></div>`; return; }
+  let d = ''; e.innerHTML = M.map((m) => { const n = date(m.t), h = n === d ? '' : `<small>${n === date(Date.now()) ? 'Сегодня' : n}</small>`; d = n; return h + (m.me ? `<div class="m me">${esc(m.x)}</div>` : his(m.x)); }).join('') + (busy ? '<p class="wait">Думает над ходом</p>' : '');
+  e.scrollTop = e.scrollHeight;
+}
+function contents() {
+  const c = []; let d = '';
+  for (const m of M.slice(-SEND)) {
+    const role = m.me ? 'user' : 'model'; if (!c.length && !m.me) continue;
+    let x = m.x; if (m.me && date(m.t) !== d) x = `(${d = date(m.t)}) ${x}`;
+    if (c.at(-1)?.role === role) c.at(-1).parts[0].text += '\n' + x; else c.push({ role, parts: [{ text: x }] });
+  }
+  return c;
+}
+// a busy Google is asked again: all models, then a pause, up to three rounds and about a minute
+async function ask() {
+  let r; const end = Date.now() + 60000;
+  for (const pause of [0, 1500, 4000]) {
+    if (pause) { const w = $('.wait'); if (w) w.textContent = 'Google занят, пробую ещё раз'; await new Promise((ok) => setTimeout(ok, pause + Math.random() * 500)); }
+    r = await round(end); if (!r.again || Date.now() > end) break;
+  }
+  return r;
+}
+async function round(end) {
+  let why = 'Нет связи. Проверь интернет.', again = false;
+  for (const [name, level] of MODELS) {
+    if (Date.now() > end) break;
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 25000);
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${name}:generateContent`, { method: 'POST', signal: stop.signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': get('key') }, body: JSON.stringify({ systemInstruction: { parts: [{ text: G(new Date().toLocaleString('ru', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })) }] }, contents: contents(), generationConfig: { maxOutputTokens: 2000, thinkingConfig: { thinkingLevel: level } } }) });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) { const x = (j.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim(); if (x) return { x }; return { why: 'Google не дал ему ответить на это. Скажи другими словами.' }; }
+      const g = j.error?.message || '';
+      if (/api.?key|credential|unauthenti/i.test(g) || r.status === 401) return { why: 'Google не принял ключ. Скопируй его ещё раз целиком и вставь в настройках.' };
+      if (/location|region|country/i.test(g)) return { why: 'Google не даёт этот сервис в твоей стране.' };
+      if (r.status >= 500) again = true;
+      why = r.status === 429 ? 'Бесплатный лимит на сейчас кончился. Попробуй позже.' : r.status >= 500 ? `Google сейчас перегружен (${r.status}). Текст не пропал, нажми «Отправить» через пару минут.` : 'Google отвечает: ' + (g.slice(0, 160) || r.status);
+      if (r.status !== 429 && r.status !== 404 && r.status < 500) break;
+    } catch (e) { if (e.name === 'AbortError') { why = 'Слишком долго нет ответа. Попробуй ещё раз.'; continue; } why = 'Нет связи. Проверь интернет.'; again = false; break; } finally { clearTimeout(timer); }
+  }
+  return { why, again };
+}
+const size = () => { text.style.height = ''; text.style.height = Math.min(text.scrollHeight, 150) + 'px'; put('draft', text.value); };
+async function send() {
+  const x = text.value.trim(); if (!x || busy) return; if (!get('key')) return A.key();
+  const my = ++turn, mine = { t: Date.now(), me: 1, x }; busy = true; $('#write button').disabled = true; $('#err').textContent = ''; M.push(mine); save(); text.value = ''; size(); draw();
+  const r = await ask(); busy = false; $('#write button').disabled = false;
+  if (my !== turn) return draw();                                      // the talk was erased meanwhile
+  if (r.x) M.push({ t: Date.now(), x: r.x }); else { M = M.filter((m) => m !== mine); if (!text.value) { text.value = x; size(); } $('#err').textContent = r.why; }
+  save(); draw();
+}
+const newApp = () => window.Phone?.newApp?.() || '';
+// new files are here: load them when he is not in the middle of something
+let fresh = false; const renew = () => { if (fresh && !busy && !sheet.open && document.activeElement !== text) { put('fresh', '1'); location.reload(); } };
+window.phoneUpdated = () => { fresh = true; renew(); }; window.phoneNewApp = () => toast('Есть новая версия. Она в настройках');
+sheet.addEventListener('close', renew); text.addEventListener('blur', () => setTimeout(renew, 300)); document.addEventListener('visibilitychange', renew);
+const A = {
+  start(b) { text.value = START[b.textContent]; size(); text.focus(); text.setSelectionRange(text.value.length, text.value.length); },
+  copy(b) { const t = b.previousElementSibling.textContent; if (window.Phone) Phone.copy(t); else navigator.clipboard?.writeText(t); toast('Скопировано'); },
+  close: () => sheet.close(),
+  menu: () => open(`<h2>Настройки</h2><p>Он помнит последние ${SEND} сообщений. Вся переписка лежит только на этом телефоне, а при ответе уходит в Google.</p>${newApp() ? `<button class="go" data-a="getapp">Скачать версию ${esc(newApp())}</button>` : ''}<button class="go" data-a="key">${get('key') ? 'Сменить ключ' : 'Вставить ключ'}</button><button class="bad" data-a="wipe">Стереть переписку</button><button data-a="close">Закрыть</button>${window.Phone?.version ? `<p class="ver">Версия ${esc(Phone.version())}. Обновляется сам.</p>` : ''}`),
+  getapp() { Phone.getApp(); sheet.close(); },
+  key: () => open(`<h2>Нужен ключ Google</h2><p>Он бесплатный, вставить надо один раз. Подойдёт и тот, что уже стоит в Prokachka.</p><ol><li>Нажми «Получить ключ» и войди в Google.</li><li>Нажми Create API key и скопируй ключ.</li><li>Вернись сюда и вставь.</li></ol><label for="k">Ключ</label><input id="k" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><p style="margin-top:12px">Google даёт ключ с 18 лет. На бесплатном тарифе переписку могут читать люди в Google, поэтому пиши без имён, паролей и интимного.</p><button class="go" data-a="savekey">Сохранить ключ</button><button data-a="getkey">Получить ключ</button>${get('key') ? '<button class="bad" data-a="dropkey">Удалить ключ</button>' : ''}<button data-a="close">Закрыть</button>`),
+  getkey() { if (window.Phone) Phone.openKey(); else window.open('https://aistudio.google.com/apikey'); },
+  savekey() { const v = $('#k').value.trim(); if (!/^[\w.-]{20,}$/.test(v)) return toast('Это не ключ. Скопируй его целиком'); if (!put('key', v)) return toast('Не сохранилось. Проверь память телефона'); sheet.close(); if (text.value.trim()) send(); else toast('Ключ сохранён'); },
+  dropkey() { try { localStorage.removeItem('key'); } catch {} sheet.close(); toast('Ключ удалён'); },
+  wipe: () => open('<h2>Стереть всю переписку?</h2><p>Он забудет всё, что ты рассказал. Вернуть нельзя.</p><button class="go" data-a="wiped">Стереть переписку</button><button data-a="close">Оставить</button>'),
+  wiped() { turn++; M = []; save(); sheet.close(); $('#err').textContent = ''; draw(); toast('Переписка стёрта'); },
+};
+document.addEventListener('click', (e) => { const b = e.target.closest('[data-a]'); if (b) A[b.dataset.a](b); });
+$('#menu').onclick = A.menu; $('#write').onsubmit = (e) => { e.preventDefault(); send(); }; text.oninput = size;
+text.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
+window.onresize = () => { if (M.length) $('#log').scrollTop = 1e9; };
+window.phoneBack = () => (sheet.open ? (sheet.close(), true) : false);
+text.value = get('draft'); size(); draw();
+if (get('fresh')) { put('fresh', ''); toast('Обновился'); }
+window.Phone?.alive?.();
